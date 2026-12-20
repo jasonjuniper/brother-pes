@@ -9,6 +9,18 @@ One finding corrects **both** published sources: the stitch list begins at
 `PEC+0x210`, not `0x214` -- what they call unknown bytes is an ordinary jump
 record positioning the needle.
 
+## Using it
+
+This crate is not on crates.io. Depend on it from git:
+
+```toml
+[dependencies]
+brother-pes = { git = "https://github.com/jasonjuniper/brother-pes" }
+```
+
+Add `rev = "<commit>"` to pin a specific commit; without it Cargo tracks the
+default branch and records whatever commit it resolved in your `Cargo.lock`.
+
 ## Scope, and why it takes polylines
 
 This crate converts **polylines** to `.pes`. It deliberately does not parse SVG
