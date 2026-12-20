@@ -11,6 +11,9 @@ license = "GPL-3.0-or-later"
 keywords = ["embroidery", "pes", "pec", "brother"]
 categories = ["encoding", "graphics"]
 readme = "README.md"
+# The GitHub repo is a read-only mirror; vault2 GitLab is where work lands.
+# It is the URL given here because it is the one a reader can actually open.
+repository = "https://github.com/jasonjuniper/brother-pes"
 # Build output and the cross-check fixtures are not part of the library. The
 # reference .pes IS kept: it is what proves this crate and the Python
 # implementation still agree byte for byte.
