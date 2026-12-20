@@ -1,0 +1,9 @@
+# Blobs are LF and checkouts are LF, on every platform. This crate's own tests
+# compare bytes against a committed reference file, and a hash that depends on
+# which machine checked the repo out is not a test.
+* text=auto eol=lf
+
+# The byte-identity reference, and any .pes: never touch these. A single CRLF
+# conversion here changes stitch coordinates into a corrupt file that still
+# loads, which is the failure this whole crate exists to avoid.
+*.pes binary

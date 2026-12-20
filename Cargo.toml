@@ -1,0 +1,36 @@
+[package]
+name = "brother-pes"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.70"
+description = "Native Brother embroidery (PES/PEC) output, verified against Brother-authored files"
+# GPL-3.0-or-later, matching the thread charts bundled in charts/. Those came
+# from Ink/Stitch, whose per-file headers grant "version 3.0 or later", so this
+# crate carries the same terms rather than relicensing data it did not author.
+license = "GPL-3.0-or-later"
+keywords = ["embroidery", "pes", "pec", "brother"]
+categories = ["encoding", "graphics"]
+readme = "README.md"
+# Build output and the cross-check fixtures are not part of the library. The
+# reference .pes IS kept: it is what proves this crate and the Python
+# implementation still agree byte for byte.
+exclude = ["target/", "tests/rust.pes"]
+
+# No dependencies, on purpose. This crate is meant to be a leaf dependency of
+# an editor (Graphite) without dragging a tree in behind it, and everything it
+# needs is integer arithmetic over points.
+#
+# It also takes POLYLINES rather than paths: an editor that already owns curve
+# maths (Graphite's bezier-rs) flattens once and hands the result over, rather
+# than this crate carrying a second, divergent curve implementation.
+[dependencies]
+
+[[example]]
+name = "chartinfo"
+
+[[example]]
+name = "fixture"
+
+[lib]
+name = "brother_pes"
+path = "src/lib.rs"

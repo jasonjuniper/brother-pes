@@ -1,0 +1,31 @@
+# Cross-implementation fixture: explicit points, so the Rust and Python
+# encoders can be compared byte for byte with the digitiser taken out of it.
+#
+# Each delta below is chosen to exercise one encoder decision.
+name CROSSCHECK
+
+color 236 0 0          # -> Red 800, slot 5
+0 0
+63 0                   # dx +63  : highest value the short form can carry
+63 63                  # dy +63
+127 63                 # dx +64  : one past it, so long form -- but still
+                       # under the jump threshold, so still a stitch
+127 190                # dy +127 : past the 70-unit jump threshold, so
+                       # this is emitted as a JUMP, not a stitch
+0 190                  # dx -127 : likewise a JUMP
+0 0                    # dy -190 : over the jump threshold, becomes a JUMP
+
+color 0 0 0            # -> Black 900, slot 20
+0 0
+2049 0                 # a 2049-unit jump: splits into 2 steps, and 2049/2 is
+                       # exactly 1024.5 -- Python's round() gives 1024 (half to
+                       # even), Rust's f64::round gives 1025. If the two files
+                       # differ, this is the line that proves why.
+2049 100
+100 100                # long move back, also a jump
+
+color 15 117 255       # -> Sky Blue 019, slot 32 (nearer than Blue 405)
+100 100
+164 100                # dx +64  : long form
+164 36                 # dy -64  : MIN_SHORT, still short form
+100 36                 # dx -64
