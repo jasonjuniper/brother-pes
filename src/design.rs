@@ -328,8 +328,9 @@ impl Design {
 		// colour rather than only within the shape that produced them.
 		if self.settings.reorder {
 			let t = self.settings.jump_threshold;
+			// min_stitch is applied again here, to the joins reordering creates
 			for block in &mut pattern.blocks {
-				block.points = reorder_runs(core::mem::take(&mut block.points), t);
+				block.points = reorder_runs(core::mem::take(&mut block.points), t, self.settings.min_stitch);
 			}
 		}
 		Ok(pattern)
@@ -359,7 +360,7 @@ impl Design {
 /// exactly the ones it will jump between.
 ///
 /// Greedy nearest-neighbour, quadratic in the number of runs in a block.
-fn reorder_runs(points: Vec<Point>, jump_threshold: i32) -> Vec<Point> {
+fn reorder_runs(points: Vec<Point>, jump_threshold: i32, min_stitch: f64) -> Vec<Point> {
 	// Integer points, and the encoder's own Chebyshev test, so the runs found
 	// here are exactly the ones it will jump between -- not an approximation
 	// of them computed before quantising.
@@ -410,10 +411,30 @@ fn reorder_runs(points: Vec<Point>, jump_threshold: i32) -> Vec<Point> {
 				}
 			}
 		}
-		let (_, k, rev) = best;
+		let (gap2, k, rev) = best;
 		let mut run = pending.remove(k);
 		if rev {
 			run.reverse();
+		}
+		// Reordering parks each run's start next to the previous run's end, so
+		// the joining move is often a fraction of a millimetre. A penetration
+		// that short shreds thread and can deflect the needle, and the usual
+		// min_stitch filter cannot catch it: that runs over each shape before
+		// any of this, when the two runs were still far apart. Measured on an
+		// 800-dot drawing, reordering alone took sub-0.6 mm stitches from 48 to
+		// 389 -- so drop the run's first point and sew straight to its second.
+		//
+		// The needle is already within min_stitch of that point, so nothing
+		// moves on the cloth. Only drop when a second point exists, and only
+		// when the move that replaces it is not itself long enough to become a
+		// jump -- otherwise removing one short stitch would add a trim.
+		let close = gap2 < (min_stitch * min_stitch) as i64;
+		if close && run.len() >= 2 {
+			let next = run[1];
+			let reach = (next.0 - at.0).abs().max((next.1 - at.1).abs());
+			if reach <= jump_threshold {
+				run.remove(0);
+			}
 		}
 		at = *run.last().expect("a run is never empty");
 		out.push(run);
@@ -551,17 +572,75 @@ mod tests {
 			jumps_plain >= 20,
 			"the unordered baseline should jump a lot; it jumped {jumps_plain} times"
 		);
-		// Control: reordering permutes and reverses runs. It must not drop or
-		// invent a single penetration.
-		assert_eq!(
-			stitches_near, stitches_plain,
-			"the stitch count must not change: {stitches_near} vs {stitches_plain}"
+		// Reordering may now DROP a penetration -- the join it would otherwise
+		// create is shorter than min_stitch, and the needle is already there --
+		// but it must never invent one.
+		assert!(
+			stitches_near <= stitches_plain,
+			"reordering must not add stitches: {stitches_near} vs {stitches_plain}"
 		);
 
 		assert!(
 			jumps_near * 2 < jumps_plain,
 			"reordering should remove most jumps: {jumps_near} vs {jumps_plain}"
 		);
+	}
+
+	/// Count the penetrations closer together than `min_stitch`.
+	fn too_short(pattern: &Pattern, min_stitch: f64) -> usize {
+		let limit = (min_stitch * min_stitch) as i64;
+		let mut n = 0;
+		for b in &pattern.blocks {
+			for w in b.points.windows(2) {
+				let (dx, dy) = ((w[1].0 - w[0].0) as i64, (w[1].1 - w[0].1) as i64);
+				if dx * dx + dy * dy < limit {
+					n += 1;
+				}
+			}
+		}
+		n
+	}
+
+	#[test]
+	fn reordering_does_not_add_short_stitches() {
+		// Reordering parks each run's start beside the previous run's end, so
+		// without care the join is a fraction of a millimetre -- a penetration
+		// that shreds thread. On real artwork that took sub-0.6 mm stitches
+		// from 48 to 389 before this was handled.
+		let make = |reorder: bool| {
+			let mut d = Design::new("SHORT");
+			d.settings.reorder = reorder;
+			d.push(dot_grid([0, 0, 0]));
+			let p = d.to_pattern().expect("should digitise");
+			let ms = d.settings.min_stitch;
+			(too_short(&p, ms), p.stitch_count(), p.bounds().expect("the design has points"))
+		};
+
+		let (short_plain, _, bounds_plain) = make(false);
+		let (short_near, _, bounds_near) = make(true);
+
+		assert!(
+			short_near <= short_plain,
+			"reordering must not add stitches under min_stitch: {short_near} vs {short_plain}"
+		);
+
+		// Dropping a join must not move the design on the cloth. The point
+		// removed was within min_stitch of where the needle already was, so the
+		// extent may shrink by at most that, and must not grow at all.
+		let slack = Settings::default().min_stitch as i32 + 1;
+		let (p0, p1) = (bounds_plain, bounds_near);
+		for (a, b, what) in [
+			(p0.min_x, p1.min_x, "left"),
+			(p0.min_y, p1.min_y, "top"),
+			(p0.max_x, p1.max_x, "right"),
+			(p0.max_y, p1.max_y, "bottom"),
+		] {
+			assert!(
+				(a - b).abs() <= slack,
+				"the {what} edge moved by {} units, more than min_stitch",
+				(a - b).abs()
+			);
+		}
 	}
 
 	#[test]
