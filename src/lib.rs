@@ -1,22 +1,3 @@
-// brother-pes: native Brother embroidery (.pes) output.
-// Copyright (C) 2026 brother-pes contributors
-//
-// This program is free software: you can redistribute it and/or modify it
-// under the terms of the GNU General Public License as published by the Free
-// Software Foundation, either version 3 of the License, or (at your option)
-// any later version.
-//
-// This program is distributed in the hope that it will be useful, but WITHOUT
-// ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
-// FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
-// more details.
-//
-// You should have received a copy of the GNU General Public License along with
-// this program. If not, see <https://www.gnu.org/licenses/>.
-//
-// The crate is GPL-3.0-or-later because charts/ carries thread palettes from
-// Ink/Stitch under those terms; see charts/PROVENANCE.md.
-
 //! Native Brother embroidery (`.pes`) output.
 //!
 //! The format layer was reverse-engineered from Brother-authored files, not
@@ -68,6 +49,7 @@
 #![warn(missing_debug_implementations)]
 
 pub mod chart;
+pub mod color;
 pub mod design;
 pub mod palette;
 pub mod pes;

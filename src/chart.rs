@@ -131,15 +131,25 @@ impl ThreadChart {
 		Ok(ThreadChart { name, threads })
 	}
 
-	/// Nearest thread in this chart to an arbitrary colour, by the same weighted
-	/// sRGB distance the built-in matcher uses.
+	/// Nearest thread in this chart to an arbitrary colour, by the same
+	/// CIEDE2000 metric the built-in matcher uses.
+	///
+	/// A vendor chart is far denser than the 64-entry machine palette --
+	/// Isacord alone has hundreds of shades -- so the gap between a perceptual
+	/// metric and a distance in gamma sRGB matters more here, not less.
 	pub fn nearest(&self, rgb: [u8; 3]) -> Option<&ChartThread> {
-		self.threads.iter().min_by_key(|th| {
-			let dr = rgb[0] as i64 - th.rgb[0] as i64;
-			let dg = rgb[1] as i64 - th.rgb[1] as i64;
-			let db = rgb[2] as i64 - th.rgb[2] as i64;
-			2 * dr * dr + 4 * dg * dg + 3 * db * db
-		})
+		let want = crate::color::srgb_to_lab(rgb);
+		let mut best: Option<(&ChartThread, f64)> = None;
+		for th in &self.threads {
+			let d = crate::color::ciede2000(want, crate::color::srgb_to_lab(th.rgb));
+			// See `ColorIndex::nearest`: only switch on a visible difference,
+			// so the choice cannot turn on a last-bit disagreement.
+			match best {
+				Some((_, bd)) if d >= bd - 1e-9 => {}
+				_ => best = Some((th, d)),
+			}
+		}
+		best.map(|(th, _)| th)
 	}
 }
 

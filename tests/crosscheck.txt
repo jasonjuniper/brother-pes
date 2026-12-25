@@ -24,7 +24,7 @@ color 0 0 0            # -> Black 900, slot 20
 2049 100
 100 100                # long move back, also a jump
 
-color 15 117 255       # -> Sky Blue 019, slot 32 (nearer than Blue 405)
+color 15 117 255       # -> Corn Flower Blue, slot 4 (dE00 9.80; Sky Blue 10.62)
 100 100
 164 100                # dx +64  : long form
 164 36                 # dy -64  : MIN_SHORT, still short form

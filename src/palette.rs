@@ -148,28 +148,34 @@ impl ColorIndex {
 		self.thread().code
 	}
 
-	/// Nearest real thread to an arbitrary colour.
+	/// Nearest real thread to an arbitrary colour, by CIEDE2000 in CIELAB.
 	///
-	/// Weighted Euclidean distance in sRGB. Adequate for thread matching, where
-	/// the table is coarse and the eye forgiving; it is not a perceptual match
-	/// and does not claim to be.
+	/// This was weighted Euclidean distance in gamma-encoded sRGB, which is
+	/// cheap and wrong in a specific way: sRGB is not perceptually uniform, so
+	/// one distance means different things in different parts of it. The
+	/// failure is not random -- it is worst among close mid-tones, which is
+	/// where this 64-entry table is densest and where a wrong answer is most
+	/// likely to be noticed on the garment.
 	///
 	/// Appliqué markers are skipped. They are not thread, and one of them is
 	/// (255, 200, 200) -- a plausible pale pink, so a matcher that considered
 	/// them would answer "stop for appliqué" to an ordinary fill colour.
 	pub fn nearest(rgb: [u8; 3]) -> Self {
+		let want = crate::color::srgb_to_lab(rgb);
 		let mut best = 1u8;
-		let mut best_d = i64::MAX;
+		let mut best_d = f64::INFINITY;
 		for (i, th) in PALETTE.iter().enumerate() {
 			if !th.is_thread() {
 				continue;
 			}
-			let dr = rgb[0] as i64 - th.rgb[0] as i64;
-			let dg = rgb[1] as i64 - th.rgb[1] as i64;
-			let db = rgb[2] as i64 - th.rgb[2] as i64;
-			// weights approximating luminance sensitivity
-			let d = 2 * dr * dr + 4 * dg * dg + 3 * db * db;
-			if d < best_d {
+			let d = crate::color::ciede2000(want, crate::color::srgb_to_lab(th.rgb));
+			// Switch only on a difference large enough to see. A CIEDE2000 of
+			// 1.0 is about one just-noticeable difference, so 1e-9 is far
+			// below anything perceptual and far above float noise. Without it
+			// a last-bit disagreement between this and the Python mirror could
+			// flip a near-tie and change the file; with it, the earlier entry
+			// wins and both implementations agree.
+			if d < best_d - 1e-9 {
 				best_d = d;
 				best = (i + 1) as u8;
 			}
