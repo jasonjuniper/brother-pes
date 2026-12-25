@@ -347,8 +347,15 @@ pub fn encode_stitches(pattern: &Pattern, jump_threshold: i32) -> Result<Encoded
 				continue;
 			}
 			if dx.abs().max(dy.abs()) > jump_threshold {
+				// TRIM, not JUMP. Brother reserves JUMP for the move at the start
+				// and the move after a colour change, where the thread is already
+				// cut; a move between regions INSIDE one colour has to cut first,
+				// or the machine drags the thread across the design. Measured on
+				// 505642.pes (5 colour changes, 6 jumps, 15 trims) and JP 43134.pes
+				// (13, 14, 10): in both, jumps == colour changes + 1 and no trim
+				// ever follows a colour change.
 				for (sdx, sdy) in split_move(dx, dy, MAX_LONG) {
-					encode_stitch(&mut out, sdx, sdy, CMD_JUMP);
+					encode_stitch(&mut out, sdx, sdy, CMD_TRIM);
 				}
 			} else {
 				for (sdx, sdy) in split_move(dx, dy, MAX_STITCH) {
@@ -567,7 +574,8 @@ pub fn read_pes(data: &[u8]) -> Result<ParsedPes, PesError> {
 		i = ni2;
 		x += dx;
 		y += dy;
-		let is_jump = (fx | fy) & CMD_JUMP != 0;
+		// Either command ends a run: both lift the needle between regions.
+		let is_jump = (fx | fy) & (CMD_JUMP | CMD_TRIM) != 0;
 		if is_jump && !cur.is_empty() {
 			blocks.push(Block::new(core::mem::take(&mut cur), color_at(ci)));
 		}
@@ -799,11 +807,74 @@ mod tests {
 			let (dx, ni, fx) = read_coord(p, i).unwrap();
 			let (dy, ni2, fy) = read_coord(p, ni).unwrap();
 			i = ni2;
-			if (fx | fy) & CMD_JUMP == 0 {
+			if (fx | fy) & (CMD_JUMP | CMD_TRIM) == 0 {
 				worst = worst.max(dx.abs()).max(dy.abs());
 			}
 		}
 		assert!(worst <= MAX_STITCH, "longest non-jump stitch was {worst}");
+	}
+
+	/// Brother's own files reserve JUMP for the move at the start and the move
+	/// after a colour change -- where the thread is already cut -- and use TRIM
+	/// for a move between regions INSIDE one colour, where it must be cut.
+	///
+	/// Measured on two commercial files before this was written:
+	///
+	///   505642.pes     5 colour changes, 6 jumps, 15 trims
+	///   JP 43134.pes  13 colour changes, 14 jumps, 10 trims
+	///
+	/// In both, jumps == colour changes + 1, every jump sits at the start or
+	/// immediately after a colour change, and no trim ever follows one. Emitting
+	/// a jump where a trim belongs leaves the thread uncut, so the machine drags
+	/// it across the design instead of snipping -- and it looks like a machine
+	/// setting rather than a defect in the file.
+	#[test]
+	fn a_move_inside_a_colour_is_a_trim_not_a_jump() {
+		let mut pat = Pattern::new("TRIMS");
+		// Two separated regions inside ONE block, so the gap between them is a
+		// within-colour move; then a second colour. Every gap is kept under
+		// MAX_LONG (2047) on purpose: split_move turns a longer one into several
+		// flagged records, and then counting records stops matching Brother's
+		// count of logical moves. Two add() calls of the same colour do NOT
+		// merge into one block, which is why both regions go in one call.
+		let mut two_regions = square(0, 0, 200, 20);
+		two_regions.extend(square(600, 0, 200, 20));
+		pat.add(two_regions, ColorIndex::new(5));
+		pat.add(square(0, 600, 200, 20), ColorIndex::new(9));
+
+		let enc = encode_stitches(&pat, JUMP_THRESHOLD).expect("encodes");
+		let (mut jumps, mut trims, mut colours) = (0usize, 0usize, 0usize);
+		let mut jump_after = Vec::new();
+		let mut i = 0usize;
+		let p = &enc.bytes;
+		let mut prev_was_colour = true; // the first record follows nothing
+		while i < p.len() {
+			if p[i] == END {
+				break;
+			}
+			if p[i] == STOP {
+				colours += 1;
+				prev_was_colour = true;
+				i += 3;
+				continue;
+			}
+			let (_, ni, fx) = read_coord(p, i).expect("coord");
+			let (_, ni2, fy) = read_coord(p, ni).expect("coord");
+			i = ni2;
+			let f = fx | fy;
+			if f & CMD_JUMP != 0 {
+				jumps += 1;
+				jump_after.push(prev_was_colour);
+			}
+			if f & CMD_TRIM != 0 {
+				trims += 1;
+			}
+			prev_was_colour = false;
+		}
+
+		assert_eq!(jumps, colours + 1, "jumps must equal colour changes + 1, as Brother's files do");
+		assert!(jump_after.iter().all(|&b| b), "every jump must be the first record or follow a colour change");
+		assert!(trims > 0, "the gap between two regions of one colour must emit a TRIM");
 	}
 
 	#[test]
