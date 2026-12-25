@@ -27,6 +27,23 @@
 //! exactly. `nearest` additionally refuses to switch on a difference too
 //! small to see, which makes the choice stable even if that ever slips.
 
+/// What a translucent paint is assumed to sit on, when nothing says otherwise.
+///
+/// White, for three reasons that happen to agree: an SVG canvas is white, a
+/// Graphite artboard defaults to white, and the blanks people test-sew on are
+/// usually light. It is still an assumption about the GARMENT, which is why it
+/// is a setting and not a constant in the compositing code -- sew onto a black
+/// shirt and a faded white shape should read as dark grey, not near-white.
+pub const BACKDROP: [u8; 3] = [255, 255, 255];
+
+/// How different from the backdrop a translucent shape must be to be stitched,
+/// in CIEDE2000 units.
+///
+/// 2.0 is about two just-noticeable differences. Below it the shape is not
+/// visible against what it sits on, so stitching it spends thread, a colour
+/// slot and a thread change on something that reads as the backdrop.
+pub const MIN_VISIBLE_DE: f64 = 2.0;
+
 /// A colour in CIELAB under D65, as `[L*, a*, b*]`.
 pub type Lab = [f64; 3];
 
@@ -148,6 +165,72 @@ pub fn ciede2000(p: Lab, q: Lab) -> f64 {
 	(dl * dl + dc * dc + dh * dh + rt * dc * dh).sqrt()
 }
 
+/// Composite a translucent colour over an opaque backdrop, source-over.
+///
+/// The blend is done in gamma-encoded sRGB, not linear light. That is not the
+/// physically correct way light mixes, but it is what SVG and CSS specify, so
+/// it is what the artwork's author saw when they chose the colour. Graphite
+/// composites over white in gamma space for its own light/dark test, for the
+/// same reason.
+///
+/// `alpha` is clamped to 0..=1. At 1.0 this returns `rgb` unchanged, so an
+/// ordinary opaque design is not perturbed at all.
+///
+/// A non-finite alpha is treated as fully opaque. `f64::clamp` propagates NaN,
+/// and `NaN as u8` saturates to 0 in Rust, so the obvious implementation turns
+/// a garbage alpha into BLACK and sews it -- the one outcome worse than
+/// ignoring the alpha. An alpha we cannot read is an unknown, and the
+/// conservative reading of an unknown is the colour the author stated.
+pub fn composite_over(rgb: [u8; 3], alpha: f64, backdrop: [u8; 3]) -> [u8; 3] {
+	let a = if alpha.is_finite() { alpha.clamp(0.0, 1.0) } else { 1.0 };
+	let mix = |c: u8, b: u8| -> u8 {
+		let v = c as f64 * a + b as f64 * (1.0 - a);
+		// Round rather than truncate: truncating biases every channel down,
+		// which drifts a pale colour toward the next darker thread.
+		v.round().clamp(0.0, 255.0) as u8
+	};
+	[mix(rgb[0], backdrop[0]), mix(rgb[1], backdrop[1]), mix(rgb[2], backdrop[2])]
+}
+
+/// The opaque colour a translucent paint reads as, or `None` if it cannot be
+/// told apart from the backdrop.
+///
+/// Thread has no transparency: there is no such thing as 20% floss. So a
+/// translucent shape has two honest renderings, and this picks between them:
+///
+///   - If what you would SEE is a distinct colour, sew that colour. 20% black
+///     over white is a light grey, and light grey thread is the right answer.
+///   - If what you would see is the backdrop, sew nothing. Below about two
+///     just-noticeable differences the shape is invisible, and stitching it
+///     would lay real thread, cost a colour slot and a thread change, and
+///     show up as backdrop-coloured stitching on the garment.
+///
+/// `min_de` is in CIEDE2000 units, where 1.0 is roughly one JND. Pass 0.0 to
+/// disable the skip and always return a colour.
+pub fn opaque_equivalent(rgb: [u8; 3], alpha: f64, backdrop: [u8; 3], min_de: f64) -> Option<[u8; 3]> {
+	let out = composite_over(rgb, alpha, backdrop);
+
+	// An OPAQUE shape is always stitched, however close to the backdrop it
+	// lands. This is not a detail. The skip exists because translucency is
+	// something thread cannot reproduce -- it is not licence to second-guess
+	// an explicit colour. White artwork on a white artboard is an ordinary
+	// design, and the Jurassic Park example in this repository is exactly
+	// that; dropping it would silently delete real stitching from a file that
+	// sews correctly today.
+	let translucent = alpha.is_finite() && alpha < 1.0;
+	if !translucent || min_de <= 0.0 {
+		return Some(out);
+	}
+
+	// Compare the composited colour with the backdrop, not the alpha with a
+	// threshold: whether a shape is visible depends on its colour as well as
+	// its opacity. 10% black over white is plainly visible; 10% white is not.
+	if ciede2000(srgb_to_lab(out), srgb_to_lab(backdrop)) < min_de {
+		return None;
+	}
+	Some(out)
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;
@@ -243,6 +326,70 @@ mod tests {
 		// matcher that forgets that is wrong by a visible amount.
 		let g = srgb_to_lab([128, 128, 128]);
 		assert!((g[0] - 53.6).abs() < 0.2, "mid grey L* {}", g[0]);
+	}
+
+	#[test]
+	fn opaque_paint_is_returned_untouched() {
+		// The common case must be exactly identity, or this change would shift
+		// the thread chosen for ordinary artwork.
+		for rgb in [[0, 0, 0], [255, 255, 255], [246, 228, 78], [17, 99, 200]] {
+			assert_eq!(composite_over(rgb, 1.0, [255, 255, 255]), rgb);
+			assert_eq!(composite_over(rgb, 1.0, [0, 0, 0]), rgb);
+			assert_eq!(opaque_equivalent(rgb, 1.0, [255, 255, 255], 2.0), Some(rgb));
+		}
+	}
+
+	#[test]
+	fn the_backdrop_decides_what_a_translucent_paint_becomes() {
+		// 20% black is a light grey on white and a near-black on black. Thread
+		// is opaque either way, so the backdrop is what makes the difference.
+		assert_eq!(composite_over([0, 0, 0], 0.2, [255, 255, 255]), [204, 204, 204]);
+		assert_eq!(composite_over([0, 0, 0], 0.2, [0, 0, 0]), [0, 0, 0]);
+		assert_eq!(composite_over([255, 255, 255], 0.2, [0, 0, 0]), [51, 51, 51]);
+	}
+
+	#[test]
+	fn a_shape_you_could_not_see_is_not_stitched() {
+		let white = [255, 255, 255];
+		// Invisible: 1% black on white.
+		assert_eq!(opaque_equivalent([0, 0, 0], 0.01, white, 2.0), None);
+		// Visible: 20% black on white is a grey anyone can see.
+		assert_eq!(opaque_equivalent([0, 0, 0], 0.2, white, 2.0), Some([204, 204, 204]));
+		// Fully transparent is never stitched.
+		assert_eq!(opaque_equivalent([0, 0, 0], 0.0, white, 2.0), None);
+		// White on white is invisible at any alpha BELOW one, which an alpha
+		// threshold alone would get wrong.
+		assert_eq!(opaque_equivalent(white, 0.5, white, 2.0), None);
+		// But fully opaque white on white is a real design and must survive.
+		assert_eq!(opaque_equivalent(white, 1.0, white, 2.0), Some(white));
+		// And with the skip disabled, even the invisible case yields a colour.
+		assert_eq!(opaque_equivalent([0, 0, 0], 0.01, white, 0.0), Some([252, 252, 252]));
+	}
+
+	#[test]
+	fn compositing_is_monotonic_in_alpha() {
+		// A guard against a sign or operand slip: more alpha must move the
+		// result toward the paint, never away.
+		let (paint, backdrop) = ([0u8, 0, 0], [255u8, 255, 255]);
+		let mut last = 256i32;
+		for step in 0..=20 {
+			let got = composite_over(paint, step as f64 / 20.0, backdrop)[0] as i32;
+			assert!(got <= last, "alpha {} gave {got}, after {last}", step as f64 / 20.0);
+			last = got;
+		}
+		assert_eq!(last, 0, "full alpha must reach the paint exactly");
+	}
+
+	#[test]
+	fn alpha_outside_the_range_is_clamped_not_wrapped() {
+		let white = [255, 255, 255];
+		assert_eq!(composite_over([0, 0, 0], 1.5, white), [0, 0, 0]);
+		assert_eq!(composite_over([0, 0, 0], -0.5, white), white);
+		// NaN is the dangerous one: clamp propagates it and `NaN as u8` is 0,
+		// so the naive version sews BLACK. Opaque is the conservative reading.
+		assert_eq!(composite_over([0, 0, 0], f64::NAN, white), [0, 0, 0], "NaN alpha means treat as opaque");
+		assert_eq!(composite_over([17, 99, 200], f64::NAN, white), [17, 99, 200]);
+		assert_eq!(composite_over([17, 99, 200], f64::INFINITY, white), [17, 99, 200]);
 	}
 
 	#[test]
