@@ -15,8 +15,26 @@ pub type Pt = (f64, f64);
 pub const RUN_STITCH_LEN: f64 = 25.0;
 /// 0.4 mm between zigzag penetrations.
 pub const SATIN_DENSITY: f64 = 4.0;
-/// 0.4 mm between fill rows.
-pub const FILL_SPACING: f64 = 4.0;
+/// 0.3 mm between fill rows.
+///
+/// Measured against two commercially digitised Brother files, whose fills sit
+/// at 0.20 mm (JP 43134) and 0.18 mm (505642) -- recovered from thread laid
+/// per covered area, per colour block, with this digitiser's own known 0.4 mm
+/// as the control that validates the method.
+///
+/// This does not go all the way to 0.2 mm, and the reason is the format, not
+/// taste: PEC addresses its stitch list with a u16, so a design cannot exceed
+/// 65,535 bytes of stitches. Brother's JP spends 54,850 of that at 0.20 mm,
+/// affordable because it covers 80% of its bounding box. A full-bleed design
+/// covering 100% needs 84,524 bytes at the same density and cannot be written
+/// at all. 0.3 mm closes about half the gap and keeps a fill-heavy 100 mm
+/// design inside the ceiling, at 58,068 bytes.
+///
+/// Denser is one setting away for a smaller or less-covered design. Nothing
+/// here has been sewn, so this is the value that matches the reference files
+/// most closely without risking a file the machine cannot read -- not a value
+/// proven on fabric.
+pub const FILL_SPACING: f64 = 3.0;
 /// 3.0 mm.
 pub const FILL_STITCH_LEN: f64 = 30.0;
 /// 0.6 mm. Below this the machine deflects the needle rather than sewing.
