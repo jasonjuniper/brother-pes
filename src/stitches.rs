@@ -17,10 +17,30 @@ pub const RUN_STITCH_LEN: f64 = 25.0;
 pub const SATIN_DENSITY: f64 = 4.0;
 /// 0.3 mm between fill rows.
 ///
-/// Measured against two commercially digitised Brother files, whose fills sit
-/// at 0.20 mm (JP 43134) and 0.18 mm (505642) -- recovered from thread laid
-/// per covered area, per colour block, with this digitiser's own known 0.4 mm
-/// as the control that validates the method.
+/// Measured against two commercially digitised Brother files, whose plain
+/// fills sit around 0.20-0.26 mm -- against this digitiser's previous 0.4 mm.
+///
+/// Two instruments agree on that, which is the only reason to believe it:
+/// thread laid per covered area per colour block, and a geometric read that
+/// projects a block onto the perpendicular of its own stitch direction and
+/// measures the gaps between rows. Both are validated against this crate's
+/// own known settings, which they recover as 0.42, 0.35 and 0.28 for inputs
+/// of 0.4, 0.35 and 0.3.
+///
+/// The range is wide ON PURPOSE. An earlier note here claimed 0.18-0.20 mm,
+/// which was too tight and too confident, for two reasons found only by
+/// rendering the files and looking at them:
+///
+///   - `JP 43134.pes` is not a Jurassic Park design. The name was read as if
+///     it were; it is an unrelated blue-and-red decorative piece.
+///   - Its fill is a cross-hatch GRID, two perpendicular row sets. Both
+///     instruments assume one direction, so on a grid block they report
+///     roughly half the true spacing. Per-block readings inside that one file
+///     range 0.10 to 0.80 mm, which is the tell that no single "Brother
+///     density" was ever there to copy.
+///
+/// So 0.3 mm is close to a mixed set of commercial values, not a measured
+/// fraction of one. Do not restate it as a precise target.
 ///
 /// This does not go all the way to 0.2 mm, and the reason is the format, not
 /// taste: PEC addresses its stitch list with a u16, so a design cannot exceed
