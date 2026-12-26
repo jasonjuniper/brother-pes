@@ -211,10 +211,26 @@ default. The solve therefore measures two points and fits the actual line:
 across 15 combinations of size and compensation it now lands exactly, bar one
 case a single 0.1 mm grid unit out.
 
-Fills are **not** compensated. Correcting a fill means offsetting its boundary
-outward, which is a different operation with its own failure at sharp corners;
-the vertex-bisector offset used for underlay distorts there, so it is not
-quietly reused for this.
+Fills **are** compensated, as of this change, by the same number. Correcting a
+fill means offsetting its boundary outward, and the vertex-bisector offset used
+for underlay is not fit for it: that one moves each vertex along its bisector,
+so the EDGE only travels `amount * sin(theta / 2)` -- 0.707 of the request on a
+square, 0.866 on a hexagon, nearly all of it on a many-sided disc. A setting
+that means a different thing on every shape, and never agrees with the satin
+compensation applied beside it, is not a setting anyone can use.
+
+`compensate_rings` therefore does a true perpendicular offset: each EDGE moves
+along its own outward normal and adjacent offset edges are intersected for the
+new vertex, so the distance is exactly right on any shape. Sharp corners are
+mitred up to 4x the offset distance and **bevelled** past that, because the
+spike an unlimited mitre throws at a near-zero angle is unbounded.
+
+Which rings grow and which shrink is decided by **nesting, not winding**: under
+`fill-rule: evenodd` a hole may be wound the same way as the ring enclosing it,
+and reading the shoelace sign would then punch the hole wider instead of
+narrower. Each ring is also checked afterwards and reverted **on its own** if
+the offset inverted it or moved its area the wrong way -- an uncompensated fill
+sews slightly narrow, where a ring that crossed over itself sews as garbage.
 
 ### The one hard size limit
 
@@ -236,18 +252,22 @@ spacing, and the error says so.
 
 ## What this does not do
 
-* **Pull compensation is a flat amount, not a fabric model.** Satin is widened
-  by one number for the whole design, and fills are not compensated at all. A
-  commercial digitiser models push and pull per fabric and per stitch type. The
-  default suits stabilised woven; knits pull harder, so **test on scrap**.
+* **Pull compensation is a flat amount, not a fabric model.** One number widens
+  satin and grows fills across the whole design. A commercial digitiser models
+  push and pull per fabric, per stitch type and per direction -- pull is
+  strongest across the stitch and weakest along it, and this does not know the
+  difference. The default suits stabilised woven; knits pull harder, so **test
+  on scrap**.
 * **Nothing here has been sewn.** Output agrees with Brother's own files on
   every invariant measured, which is not the same as a stitch-out.
 * **PE-Design may show the design as empty.** This writer emits the minimal
   header machines read, not the `CEmbOne`/`CSewSeg` section PE-Design wants.
   Machines stitch it correctly either way.
-* **The inward offset used for underlay is crude** -- vertices move along their
-  angle bisector -- and can self-intersect on deeply concave shapes. A
-  production tool needs a real polygon offset.
+* **The inward offset used for underlay is still crude** -- vertices move along
+  their angle bisector -- and can self-intersect on deeply concave shapes. Pull
+  compensation no longer uses it (see above), but the underlay inset does, where
+  the figure is already documented as an upper bound. Moving the underlay onto
+  `offset_ring` would change existing output and wants a stitch-out first.
 * Only `#PES0001` is written. The reader also handles `#PES0050`.
 
 ## Licence

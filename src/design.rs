@@ -198,9 +198,17 @@ impl Design {
 			ShapeKind::Fill { rings } => {
 				let rings: Vec<Vec<Pt>> = rings.iter().map(|r| r.iter().map(sc).collect()).collect();
 				let outer = rings.first().map(|r| ring_area2(r).abs() / 2.0).unwrap_or(0.0);
+				// Measured on the DRAWN rings, before compensation, for the same
+				// reason satin's width test is: compensation should change how a
+				// region sews, never whether it is stitched at all. Otherwise a
+				// shape too small to fill could be grown into being fillable,
+				// and the threshold would depend on a correction setting.
 				if outer < s.min_fill_area {
 					return Vec::new();
 				}
+				// Compensate first, so the underlay sits inside the boundary
+				// that is actually going to be sewn rather than the drawn one.
+				let rings = stitches::compensate_rings(&rings, s.pull_compensation);
 				let mut pts = Vec::new();
 				if s.underlay {
 					pts.extend(stitches::centre_walk_underlay(&rings, s.underlay_inset, s.run_stitch_len));
@@ -782,12 +790,16 @@ mod tests {
 	}
 
 	#[test]
-	fn a_fill_only_design_is_untouched_by_compensation() {
-		// Compensation applies to satin and nothing else, so artwork made only
-		// of fills is byte-identical whatever it is set to. That is the
-		// intended behaviour and not a wiring fault, which is worth pinning:
-		// the obvious end-to-end check is to export real artwork at two
-		// settings and diff it, and on a fill-only file that diff is empty.
+	fn a_fill_only_design_IS_compensated_now() {
+		// This replaces `a_fill_only_design_is_untouched_by_compensation`,
+		// which pinned the OPPOSITE and was correct when it was written:
+		// compensation reached satin and nothing else, so a fill-only file was
+		// byte-identical at any setting. That was a documented limitation, not
+		// an oversight, and removing it is the change this test now guards.
+		//
+		// Why it had to change: a fill pulls in exactly as a satin column does,
+		// and a satin border drawn around a compensated fill no longer met the
+		// fill it bordered. One number now corrects the whole design.
 		let r = rect(0.0, 0.0, 400.0, 400.0);
 		let encode = |comp: f64| {
 			let mut d = Design::new("FILLONLY");
@@ -795,18 +807,22 @@ mod tests {
 			d.settings.pull_compensation = comp;
 			crate::pes_bytes(&d.to_pattern().unwrap()).unwrap()
 		};
-		assert_eq!(encode(0.0), encode(2.0));
-		assert_eq!(encode(0.0), encode(20.0));
-		// and the same design WITH a stroke does change, so the comparison
-		// above is capable of telling the difference
-		let with_stroke = |comp: f64| {
-			let mut d = Design::new("STROKED");
+		assert_ne!(encode(0.0), encode(20.0), "a fill must now respond to compensation");
+
+		// and it grows by the amount asked for, on the TOTAL width, which is
+		// what makes the number mean the same thing as it does for satin.
+		let extent = |comp: f64| {
+			let mut d = Design::new("FILLONLY");
 			d.push(Shape::fill(vec![r.clone()], [0xEC, 0x00, 0x00]));
-			d.push(Shape::stroke(r.clone(), [0x00, 0x00, 0x00], 16.0));
 			d.settings.pull_compensation = comp;
-			crate::pes_bytes(&d.to_pattern().unwrap()).unwrap()
+			d.to_pattern().unwrap().bounds().unwrap().width() as f64
 		};
-		assert_ne!(with_stroke(0.0), with_stroke(20.0));
+		let (e0, e2) = (extent(0.0), extent(20.0));
+		assert!((e2 - e0 - 20.0).abs() <= 1.0, "gained {} units, wanted 20", e2 - e0);
+
+		// Control: zero must still change nothing at all, so the assertions
+		// above are not passing because every export differs from every other.
+		assert_eq!(encode(0.0), encode(0.0));
 	}
 
 	#[test]

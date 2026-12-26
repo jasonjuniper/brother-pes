@@ -421,6 +421,205 @@ fn shrink_ring(ring: &[Pt], inset: f64) -> Vec<Pt> {
 ///
 /// Underlay is what stops a fill sinking into knitwear. This is the simplest
 /// useful form; a production digitiser would also offer edge-walk and zigzag.
+/// Signed doubled area. Sign is the winding; magnitude is twice the area.
+fn ring_area2(ring: &[Pt]) -> f64 {
+	let n = ring.len();
+	if n < 3 {
+		return 0.0;
+	}
+	let mut a = 0.0;
+	for i in 0..n {
+		let (x1, y1) = ring[i];
+		let (x2, y2) = ring[(i + 1) % n];
+		a += x1 * y2 - x2 * y1;
+	}
+	a
+}
+
+/// Crossing-number test. A point exactly on the boundary may answer either way,
+/// which is why this is only ever asked about a vertex of a DIFFERENT ring.
+fn point_in_ring(p: Pt, ring: &[Pt]) -> bool {
+	let n = ring.len();
+	if n < 3 {
+		return false;
+	}
+	let mut inside = false;
+	let mut j = n - 1;
+	for i in 0..n {
+		let (xi, yi) = ring[i];
+		let (xj, yj) = ring[j];
+		if (yi > p.1) != (yj > p.1) {
+			let t = (p.1 - yi) / (yj - yi);
+			if p.0 < xi + t * (xj - xi) {
+				inside = !inside;
+			}
+		}
+		j = i;
+	}
+	inside
+}
+
+/// How many other rings each ring sits inside.
+///
+/// Winding cannot answer this. These rings come from an SVG, and under
+/// `fill-rule: evenodd` -- which is what `Shape::Fill` documents -- a hole may
+/// be wound the SAME way as the ring enclosing it and still be a hole. Reading
+/// the shoelace sign would then call it an island and grow it, punching the
+/// hole wider instead of narrower.
+fn nesting_depths(rings: &[Vec<Pt>]) -> Vec<usize> {
+	let mut depths = vec![0usize; rings.len()];
+	for (i, ring) in rings.iter().enumerate() {
+		let Some(&probe) = ring.first() else { continue };
+		for (j, other) in rings.iter().enumerate() {
+			if i != j && point_in_ring(probe, other) {
+				depths[i] += 1;
+			}
+		}
+	}
+	depths
+}
+
+/// Did the offset do what was asked, and nothing worse?
+///
+/// The bisector offset distorts at sharp corners and can cross a ring over
+/// itself on a deeply concave shape. There is no cheap exact test for that, so
+/// this asks the question that a failure almost always answers wrongly: did the
+/// enclosed area move in the direction requested, and did the winding survive?
+/// A ring that inverted, collapsed, or shrank when it was told to grow has
+/// gone wrong in some way, whatever the way was.
+fn offset_is_sane(before: &[Pt], after: &[Pt], growing: bool) -> bool {
+	if after.len() < 4 {
+		return false;
+	}
+	let a0 = ring_area2(before);
+	let a1 = ring_area2(after);
+	if a0 == 0.0 || a1 == 0.0 {
+		return false;
+	}
+	if a0.signum() != a1.signum() {
+		return false; // turned inside out
+	}
+	if growing { a1.abs() > a0.abs() } else { a1.abs() < a0.abs() }
+}
+
+/// How far a mitred corner may reach, as a multiple of the offset distance.
+///
+/// SVG's default is 4 and that is the right order here. A corner sharper than
+/// this is bevelled instead: two points, each on its own offset edge. The spike
+/// a limitless mitre produces at a near-zero angle is unbounded, and on fabric
+/// it is a single stitch flung outside the shape.
+const MITRE_LIMIT: f64 = 4.0;
+
+/// True perpendicular offset of a closed ring. Positive expands, negative
+/// contracts, both measured from the ring's own interior as its winding gives
+/// it.
+///
+/// Each EDGE is moved `distance` along its own outward normal and adjacent
+/// offset edges are intersected to find the new vertex, so the perpendicular
+/// distance is exactly `distance` everywhere -- which is the whole point, and
+/// what `shrink_ring` does not do. That one moves each vertex `distance` along
+/// its bisector, leaving the edge only `distance * sin(theta / 2)` away: on a
+/// square, 0.707 of what was asked, on a many-sided disc nearly all of it.
+/// Fine for an underlay inset, where the figure is already an upper bound and
+/// under-insetting is harmless. Useless for pull compensation, where the number
+/// has to mean the same thing on every shape and has to agree with the satin
+/// compensation applied beside it.
+fn offset_ring(ring: &[Pt], distance: f64, mitre_limit: f64) -> Vec<Pt> {
+	let closed = ring.len() >= 2 && ring[0] == *ring.last().unwrap();
+	let n = if closed { ring.len() - 1 } else { ring.len() };
+	if n < 3 {
+		return ring.to_vec();
+	}
+	let area = ring_area2(&ring[..n]);
+	if area == 0.0 {
+		return ring.to_vec();
+	}
+	// For a ring whose shoelace area is positive in these screen coordinates,
+	// (-dy, dx)/l points INWARD -- the same fact shrink_ring relies on -- so
+	// the outward normal is its negation, flipped again for the other winding.
+	let sign = -area.signum();
+	let outward = |a: Pt, b: Pt| -> Option<Pt> {
+		let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+		let l = dx.hypot(dy);
+		if l < 1e-12 {
+			return None;
+		}
+		Some((sign * -dy / l, sign * dx / l))
+	};
+
+	let mut out: Vec<Pt> = Vec::with_capacity(n + 2);
+	for i in 0..n {
+		let prev = ring[(i + n - 1) % n];
+		let cur = ring[i];
+		let next = ring[(i + 1) % n];
+		let (Some(n1), Some(n2)) = (outward(prev, cur), outward(cur, next)) else {
+			continue;
+		};
+		let (sx, sy) = (n1.0 + n2.0, n1.1 + n2.1);
+		let len2 = sx * sx + sy * sy;
+		if len2 < 1e-18 {
+			// The edges double back on themselves; there is no corner to mitre.
+			continue;
+		}
+		// The two offset lines meet on the bisector at 2 * distance / |n1+n2|,
+		// so the mitre reaches 2 / |n1+n2| times the distance asked for.
+		let ratio = 2.0 / len2.sqrt();
+		if ratio > mitre_limit {
+			// Bevel: one point per offset edge. Both are exactly `distance`
+			// from their own edge, so the perpendicular promise still holds.
+			out.push((cur.0 + n1.0 * distance, cur.1 + n1.1 * distance));
+			out.push((cur.0 + n2.0 * distance, cur.1 + n2.1 * distance));
+		} else {
+			let k = 2.0 * distance / len2;
+			out.push((cur.0 + sx * k, cur.1 + sy * k));
+		}
+	}
+	if out.len() >= 3 {
+		out.push(out[0]);
+	}
+	out
+}
+
+/// Grow a filled region so the SEWN result matches the DRAWN one.
+///
+/// Thread under tension draws the fabric in from both sides, so a fill sews
+/// narrower than it was drawn. The correction is to move the boundary outward
+/// before stitching.
+///
+/// `compensation` is the same number `compensated_width` takes and means the
+/// same thing -- the total width gained -- so each boundary moves by HALF of
+/// it. That is deliberate: one number compensates a whole design, and a satin
+/// border keeps meeting the fill it borders. A fill corrected by the full
+/// amount per side would gain twice what the satin beside it gained.
+///
+/// A hole is moved the other way, toward its own interior, because shrinking a
+/// hole and growing an island are the same request: push the boundary away from
+/// the thread. Nesting decides which, not winding -- see `nesting_depths`.
+///
+/// Each ring is checked afterwards and **reverted on its own** if the offset
+/// went wrong, so one bad ring costs its own correction rather than the shape.
+/// Reverting is the right failure: an uncompensated fill sews slightly narrow,
+/// where a ring that crossed over itself sews as garbage.
+///
+/// Negative compensation is ignored, as it is for satin.
+pub fn compensate_rings(rings: &[Vec<Pt>], compensation: f64) -> Vec<Vec<Pt>> {
+	let amount = compensation.max(0.0) / 2.0;
+	if amount <= 0.0 {
+		return rings.to_vec();
+	}
+	let depths = nesting_depths(rings);
+	rings
+		.iter()
+		.zip(depths)
+		.map(|(ring, depth)| {
+			let growing = depth % 2 == 0;
+			// offset_ring is positive-outward, so a hole takes the negative.
+			let moved = offset_ring(ring, if growing { amount } else { -amount }, MITRE_LIMIT);
+			if offset_is_sane(ring, &moved, growing) { moved } else { ring.clone() }
+		})
+		.collect()
+}
+
 pub fn centre_walk_underlay(rings: &[Vec<Pt>], inset: f64, length: f64) -> Vec<Pt> {
 	let mut out = Vec::new();
 	for ring in rings {
@@ -443,6 +642,213 @@ mod tests {
 
 	fn rect(x0: f64, y0: f64, x1: f64, y1: f64) -> Vec<Pt> {
 		vec![(x0, y0), (x1, y0), (x1, y1), (x0, y1), (x0, y0)]
+	}
+
+	fn disc(cx: f64, cy: f64, r: f64, n: usize) -> Vec<Pt> {
+		let mut v: Vec<Pt> = (0..n)
+			.map(|i| {
+				let a = std::f64::consts::TAU * (i as f64) / (n as f64);
+				(cx + r * a.cos(), cy + r * a.sin())
+			})
+			.collect();
+		v.push(v[0]);
+		v
+	}
+
+	fn area_of(ring: &[Pt]) -> f64 {
+		ring_area2(ring).abs() / 2.0
+	}
+
+	/// The two implementations must agree, and nothing else checks that.
+	///
+	/// `examples/fixture.rs` cross-checks Rust against Python at the FORMAT
+	/// layer by feeding both an explicit point list, which deliberately skips
+	/// the digitisers. So a digitiser that disagreed would not be caught -- and
+	/// one did: the Python front end defaulted fill_angle to 45 while this
+	/// crate defaulted it to 0, for the whole life of both, invisibly.
+	///
+	/// These numbers are the Python `compensate_rings` output for this fixture,
+	/// recorded to nine places. `tests/test_roundtrip.py` asserts the same
+	/// list, so if either side moves, its own suite fails.
+	#[test]
+	fn compensation_agrees_with_the_python_implementation() {
+		let sq = vec![(0.0, 0.0), (400.0, 0.0), (400.0, 400.0), (0.0, 400.0), (0.0, 0.0)];
+		let hole = vec![(100.0, 100.0), (300.0, 100.0), (300.0, 300.0), (100.0, 300.0), (100.0, 100.0)];
+		let out = compensate_rings(&[sq, hole], 10.0);
+		let want: [&[Pt]; 2] = [
+			&[(-5.0, -5.0), (405.0, -5.0), (405.0, 405.0), (-5.0, 405.0), (-5.0, -5.0)],
+			&[(105.0, 105.0), (295.0, 105.0), (295.0, 295.0), (105.0, 295.0), (105.0, 105.0)],
+		];
+		assert_eq!(out.len(), want.len());
+		for (i, (got, exp)) in out.iter().zip(want.iter()).enumerate() {
+			assert_eq!(got.len(), exp.len(), "ring {i} has {} points, Python gave {}", got.len(), exp.len());
+			for (j, (g, e)) in got.iter().zip(exp.iter()).enumerate() {
+				assert!(
+					(g.0 - e.0).abs() < 1e-9 && (g.1 - e.1).abs() < 1e-9,
+					"ring {i} point {j}: Rust {g:?}, Python {e:?}"
+				);
+			}
+		}
+	}
+
+	#[test]
+	fn compensation_grows_a_plain_fill_by_half_on_each_side() {
+		// 20 x 20 drawn, 1.0 compensation -> 0.5 each side -> 21 x 21 sewn.
+		let r = vec![rect(0.0, 0.0, 200.0, 200.0)];
+		let out = compensate_rings(&r, 10.0);
+		let xs: Vec<f64> = out[0].iter().map(|p| p.0).collect();
+		let w = xs.iter().cloned().fold(f64::MIN, f64::max) - xs.iter().cloned().fold(f64::MAX, f64::min);
+		// Half the compensation on each side, so the total gains all of it.
+		assert!((w - 210.0).abs() < 1e-6, "width {w}, wanted 210");
+	}
+
+	#[test]
+	fn a_hole_is_made_smaller_not_larger() {
+		// This is the one that winding would get wrong. Both rings are wound
+		// the SAME way, which fill-rule:evenodd permits, so the shoelace sign
+		// says "island" for both and would punch the hole wider.
+		let outer = disc(0.0, 0.0, 200.0, 64);
+		let hole = disc(0.0, 0.0, 80.0, 64);
+		assert_eq!(
+			ring_area2(&outer).signum(),
+			ring_area2(&hole).signum(),
+			"the fixture must have both rings wound alike or it tests nothing"
+		);
+		let before = (area_of(&outer), area_of(&hole));
+		let out = compensate_rings(&[outer, hole], 10.0);
+		let after = (area_of(&out[0]), area_of(&out[1]));
+		assert!(after.0 > before.0, "the outer ring should have grown");
+		assert!(after.1 < before.1, "the HOLE should have shrunk, not grown");
+	}
+
+	#[test]
+	fn nesting_is_what_decides_and_not_winding() {
+		let outer = disc(0.0, 0.0, 200.0, 48);
+		let mut hole = disc(0.0, 0.0, 80.0, 48);
+		// Reverse the hole so the two windings now DISAGREE. The answer must
+		// not change: it is still a hole, and must still shrink.
+		hole.reverse();
+		assert_ne!(ring_area2(&outer).signum(), ring_area2(&hole).signum());
+		let before = area_of(&hole);
+		let out = compensate_rings(&[outer, hole], 10.0);
+		assert!(area_of(&out[1]) < before, "winding changed the verdict; it must not");
+	}
+
+	#[test]
+	fn an_island_inside_a_hole_grows_again() {
+		// depth 0 grow, depth 1 shrink, depth 2 grow. Three levels is the
+		// shallowest nesting that can tell parity from "outer vs the rest".
+		let a = disc(0.0, 0.0, 300.0, 48);
+		let b = disc(0.0, 0.0, 200.0, 48);
+		let c = disc(0.0, 0.0, 100.0, 48);
+		let before = [area_of(&a), area_of(&b), area_of(&c)];
+		let out = compensate_rings(&[a, b, c], 10.0);
+		assert!(area_of(&out[0]) > before[0], "outer must grow");
+		assert!(area_of(&out[1]) < before[1], "hole must shrink");
+		assert!(area_of(&out[2]) > before[2], "island inside the hole must grow again");
+	}
+
+	#[test]
+	fn zero_and_negative_compensation_change_nothing() {
+		let r = vec![rect(0.0, 0.0, 200.0, 200.0), disc(100.0, 100.0, 40.0, 32)];
+		assert_eq!(compensate_rings(&r, 0.0), r);
+		assert_eq!(compensate_rings(&r, -50.0), r, "negative must be ignored, as it is for satin");
+	}
+
+	#[test]
+	fn a_hole_too_small_to_shrink_is_reverted_rather_than_inverted() {
+		// This is where an offset really does go wrong. A 0.4 mm hole told to
+		// close up by 2.5 mm a side passes straight through zero and comes out
+		// inside out. The guard must hand back the original ring.
+		let outer = rect(0.0, 0.0, 400.0, 400.0);
+		let tiny = disc(200.0, 200.0, 2.0, 16);
+		let out = compensate_rings(&[outer, tiny.clone()], 50.0);
+		assert_eq!(out[1], tiny, "an inverted hole must revert, not ship");
+
+		// The control: the SAME hole with an amount it can absorb does move,
+		// so the assertion above is not passing because nothing ever happens.
+		let outer2 = rect(0.0, 0.0, 400.0, 400.0);
+		let ok = compensate_rings(&[outer2, tiny.clone()], 1.0);
+		assert_ne!(ok[1], tiny, "a hole that CAN shrink must still be shrunk");
+		assert!(area_of(&ok[1]) < area_of(&tiny));
+	}
+
+	#[test]
+	fn a_sharp_corner_is_bevelled_instead_of_spiked() {
+		// A triangle with a 10-degree corner at the origin. An unlimited mitre
+		// flings that vertex 2/|n1+n2| -- about 11x the offset distance -- away
+		// from the shape. The limit must bevel it into two points instead.
+		let b = (10.0f64).to_radians();
+		let spike = vec![(0.0, 0.0), (400.0, 0.0), (400.0 * b.cos(), 400.0 * b.sin()), (0.0, 0.0)];
+
+		// How far the offset ran from the shape: for each new point, the
+		// distance to the NEAREST original vertex. A correct offset keeps
+		// every point within distance * limit of the outline it came from.
+		let reach = |out: &Vec<Pt>| -> f64 {
+			out.iter()
+				.map(|q| spike.iter().map(|v| (q.0 - v.0).hypot(q.1 - v.1)).fold(f64::MAX, f64::min))
+				.fold(0.0f64, f64::max)
+		};
+
+		let limited = reach(&offset_ring(&spike[..], 10.0, MITRE_LIMIT));
+		assert!(limited <= 10.0 * MITRE_LIMIT + 1e-6, "a vertex reached {limited}, past the mitre limit");
+
+		// Control: the same corner with no practical limit DOES spike, so the
+		// assertion above is measuring the limit and not the geometry.
+		let unlimited = reach(&offset_ring(&spike[..], 10.0, 1.0e9));
+		assert!(
+			unlimited > 10.0 * MITRE_LIMIT,
+			"the control did not spike ({unlimited}); this test proves nothing"
+		);
+	}
+
+	#[test]
+	fn the_offset_distance_is_perpendicular_on_every_shape() {
+		// The property that makes the setting mean anything: a square, a
+		// hexagon and a disc must all gain the SAME perpendicular amount.
+		// The bisector method gives 0.707, 0.866 and ~1.0 respectively.
+		let d = 10.0;
+		let sq = offset_ring(&rect(0.0, 0.0, 400.0, 400.0), d, MITRE_LIMIT);
+		let xs: Vec<f64> = sq.iter().map(|p| p.0).collect();
+		let grew = (xs.iter().cloned().fold(f64::MIN, f64::max) - xs.iter().cloned().fold(f64::MAX, f64::min) - 400.0) / 2.0;
+		assert!((grew - d).abs() < 1e-6, "square gained {grew} a side, wanted {d}");
+
+		for sides in [6usize, 12, 64] {
+			let r = 200.0;
+			let poly = disc(0.0, 0.0, r, sides);
+			let out = offset_ring(&poly, d, MITRE_LIMIT);
+			// Perpendicular distance from the centre to an edge midpoint.
+			let apo_before = {
+				let m = ((poly[0].0 + poly[1].0) / 2.0, (poly[0].1 + poly[1].1) / 2.0);
+				m.0.hypot(m.1)
+			};
+			let apo_after = {
+				let m = ((out[0].0 + out[1].0) / 2.0, (out[0].1 + out[1].1) / 2.0);
+				m.0.hypot(m.1)
+			};
+			let g = apo_after - apo_before;
+			assert!((g - d).abs() < 1e-6, "{sides}-gon gained {g}, wanted {d}");
+		}
+	}
+
+	#[test]
+	fn a_degenerate_ring_is_left_alone() {
+		let two = vec![vec![(0.0, 0.0), (10.0, 0.0)]];
+		assert_eq!(compensate_rings(&two, 10.0), two);
+		let empty: Vec<Vec<Pt>> = vec![];
+		assert_eq!(compensate_rings(&empty, 10.0), empty);
+	}
+
+	#[test]
+	fn compensation_matches_satin_for_the_same_number() {
+		// The promise that makes one setting legitimate: a satin column and a
+		// fill given the same compensation both gain it on their TOTAL width.
+		let drawn = 200.0;
+		let satin = compensated_width(drawn, 10.0, 1000.0);
+		let out = compensate_rings(&[rect(0.0, 0.0, drawn, drawn)], 10.0);
+		let xs: Vec<f64> = out[0].iter().map(|p| p.0).collect();
+		let fill = xs.iter().cloned().fold(f64::MIN, f64::max) - xs.iter().cloned().fold(f64::MAX, f64::min);
+		assert!((satin - fill).abs() < 1e-6, "satin {satin}, fill {fill} -- they must agree");
 	}
 
 	#[test]
